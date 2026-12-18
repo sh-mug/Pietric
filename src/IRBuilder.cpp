@@ -58,9 +58,12 @@ enum class Mode {
 };
 
 // Copies are keyed by node and by kind: a depth-tracked copy by its depth, a cached one by
-// kCachedKey plus the number of values in its window, and a generic one by kGenericKey.
+// kCachedKey plus the number of values in its window, plus kHoleKey if the heap has a hole (see
+// CodeGen::hole), and a generic one by kGenericKey.
 constexpr int kCachedKey = 1000;
+constexpr int kHoleKey = 100;
 constexpr int kGenericKey = -1;
+static_assert(kWindowSize < kHoleKey, "the window size and the hole must not share a key");
 
 // Emits main() for an execution graph.
 //
@@ -129,6 +132,15 @@ private:
     // depth of a depth-tracked stack, or the size of the window; 0 in generic copies).
     Mode mode = Mode::Tracked;
     int depth = 0;
+    // Whether the heap of a cached copy has a hole: a roll by -1 past the window takes a value
+    // out from below the heap values it covers, and the values above it would move down to
+    // fill its place. Programs reach a value deep in the stack with such a roll and put it back
+    // with a roll by 1 of one value less, and the values would then move up again. So the hole
+    // stays until either such a roll puts a value back into it, or anything else needs the heap,
+    // which first closes it (closeHole). The hole is at index holeLocal of the buffer, which
+    // then holds one value more than the heap size says.
+    bool hole = false;
+    AllocaInst *holeLocal = nullptr;  // i64
     // The values in the slots, where known in the code being emitted (else null): values are
     // reused instead of loaded again, and a copy starts with the constants that knownTops
     // finds at the top of the stack, so that a roll by pushed constants becomes a renaming of
@@ -137,12 +149,14 @@ private:
     struct State {
         Mode mode;
         int depth;
+        bool hole;
         std::vector<Value *> known;
     };
-    State state() const { return { mode, depth, known }; }
+    State state() const { return { mode, depth, hole, known }; }
     void restore(State saved) {
         mode = saved.mode;
         depth = saved.depth;
+        hole = saved.hole;
         known = std::move(saved.known);
     }
     int stateKey() const;
@@ -192,6 +206,8 @@ private:
     // Moves `count` values from the top of the heap stack, which must hold them, to the bottom
     // of the window.
     void refill(int count);
+    // Moves the heap values above the hole, if any, down into it.
+    void closeHole();
     // Moves `count` heap values, starting at `from`, one place up or down.
     void moveHeapValues(Value *from, Value *count, bool up);
     // Makes room in the heap buffer for `count` values above `size`.
@@ -238,17 +254,20 @@ CodeGen::CodeGen(LLVMContext &ctx, Module &module)
 int CodeGen::stateKey() const {
     switch (mode) {
         case Mode::Tracked: return depth;
-        case Mode::Cached: return kCachedKey + depth;
+        case Mode::Cached: return kCachedKey + depth + (hole ? kHoleKey : 0);
         case Mode::Generic: return kGenericKey;
     }
     return kGenericKey;
 }
 
 std::string CodeGen::copyName(int node, int stateKey) const {
-    return "node" + std::to_string(node) +
-           (stateKey == kGenericKey ? ".g"
-            : stateKey >= kCachedKey ? ".c" + std::to_string(stateKey - kCachedKey)
-                                     : ".d" + std::to_string(stateKey));
+    std::string name = "node" + std::to_string(node);
+    if (stateKey == kGenericKey)
+        return name + ".g";
+    if (stateKey < kCachedKey)
+        return name + ".d" + std::to_string(stateKey);
+    int cached = stateKey - kCachedKey;
+    return name + ".c" + std::to_string(cached % kHoleKey) + (cached >= kHoleKey ? "h" : "");
 }
 
 BasicBlock *CodeGen::copyOf(int node, int stateKey) {
@@ -323,12 +342,16 @@ void CodeGen::jump(int node) {
 }
 
 void CodeGen::enter(int node, int key) {
-    if (key == kGenericKey)
+    hole = false;
+    if (key == kGenericKey) {
         mode = Mode::Generic, depth = 0;
-    else if (key >= kCachedKey)
-        mode = Mode::Cached, depth = key - kCachedKey;
-    else
+    } else if (key >= kCachedKey) {
+        mode = Mode::Cached;
+        depth = (key - kCachedKey) % kHoleKey;
+        hole = key - kCachedKey >= kHoleKey;
+    } else {
         mode = Mode::Tracked, depth = key;
+    }
     known.assign(kMaxTrackedDepth, nullptr);
     const std::vector<int32_t> &tops = knownTops[node];
     for (int i = 0; i < depth && i < static_cast<int>(tops.size()); i++)
@@ -513,6 +536,7 @@ void CodeGen::spill() {
 
 void CodeGen::moveToHeap(int count) {
     assert(!generic() && count <= depth);
+    closeHole();
     if (count == 0)
         return;
     Value *size = builder.CreateLoad(i64, sizeSlot, "size");
@@ -529,6 +553,7 @@ void CodeGen::moveToHeap(int count) {
 
 void CodeGen::refill(int count) {
     assert(cached() && depth + count <= kWindowSize);
+    closeHole();
     for (int i = depth - 1; i >= 0; i--)
         setSlot(i + count, getSlot(i));
     Value *size = builder.CreateNUWSub(builder.CreateLoad(i64, sizeSlot, "size"), index(count));
@@ -539,6 +564,18 @@ void CodeGen::refill(int count) {
                                                       builder.CreateNUWAdd(size, index(i)))));
     builder.CreateStore(size, sizeSlot);
     depth += count;
+}
+
+void CodeGen::closeHole() {
+    if (!hole)
+        return;
+    hole = false;
+    // The buffer holds size + 1 values, the hole among them; the ones above it move down.
+    Value *size = builder.CreateLoad(i64, sizeSlot, "size");
+    Value *at = builder.CreateLoad(i64, holeLocal, "hole");
+    Value *above = builder.CreateNUWAdd(at, index(1));
+    moveHeapValues(builder.CreateInBoundsGEP(i32, stackBuffer(), above),
+                   builder.CreateSub(size, at), false);
 }
 
 void CodeGen::moveHeapValues(Value *from, Value *count, bool up) {
@@ -701,8 +738,9 @@ void CodeGen::emitRoll(int next) {
 // values whose depth is only known at run time are common, and the window may hold fewer
 // values than they need because pops refill it only one value at a time. Else the roll reaches
 // into the heap: by 1 or -1, which programs use to reach values deep in the stack, it moves
-// one value past the heap values it covers and leaves the rest of the window in place;
-// otherwise it moves the window to the heap and rolls there.
+// one value past the heap values it covers and leaves the rest of the window in place (a roll
+// by -1 leaves a hole where the value was, unless the values above it are known to be few:
+// see hole); otherwise it moves the window to the heap and rolls there.
 void CodeGen::emitCachedRoll(Value *rollDepth, Value *rolls, int next) {
     auto inWindow = [&] {
         emitTrackedRoll(rollDepth, rolls);
@@ -733,25 +771,55 @@ void CodeGen::emitCachedRoll(Value *rollDepth, Value *rolls, int next) {
             [&] {
                 // The top value goes below the covered heap values.
                 Value *top = pop();
+                auto insert = [&] {
+                    Value *size = builder.CreateLoad(i64, sizeSlot, "size");
+                    reserve(size, 1);
+                    Value *start = builder.CreateSub(size, covered);
+                    Value *at = builder.CreateInBoundsGEP(i32, stackBuffer(), start);
+                    moveHeapValues(at, covered, true);
+                    builder.CreateStore(top, at);
+                    builder.CreateStore(builder.CreateNUWAdd(size, index(1)), sizeSlot);
+                    jump(next);
+                };
+                if (!hole) {
+                    insert();
+                    return;
+                }
+                // Where the hole is, the value goes into it, and the values above stay.
                 Value *size = builder.CreateLoad(i64, sizeSlot, "size");
-                reserve(size, 1);
-                Value *start = builder.CreateSub(size, covered);
-                Value *at = builder.CreateInBoundsGEP(i32, stackBuffer(), start);
-                moveHeapValues(at, covered, true);
-                builder.CreateStore(top, at);
-                builder.CreateStore(builder.CreateNUWAdd(size, index(1)), sizeSlot);
-                jump(next);
+                Value *at = builder.CreateLoad(i64, holeLocal, "hole");
+                emitBranch(builder.CreateICmpEQ(builder.CreateSub(size, covered), at),
+                    [&] {
+                        hole = false;
+                        builder.CreateStore(top, builder.CreateInBoundsGEP(i32, stackBuffer(), at));
+                        builder.CreateStore(builder.CreateNUWAdd(size, index(1)), sizeSlot);
+                        jump(next);
+                    },
+                    [&] {
+                        closeHole();
+                        insert();
+                    });
             },
             [&] {
                 emitBranch(byMinusOne,
                     [&] {
-                        // The lowest covered heap value comes to the top.
+                        // The lowest covered heap value comes to the top. If the values above
+                        // it are known to be few, they move down at once, one by one, which
+                        // LLVM can see through; otherwise it leaves a hole.
+                        closeHole();
                         Value *size = builder.CreateLoad(i64, sizeSlot, "size");
                         Value *start = builder.CreateSub(size, covered);
                         Value *at = builder.CreateInBoundsGEP(i32, stackBuffer(), start);
                         Value *value = builder.CreateLoad(i32, at);
-                        moveHeapValues(builder.CreateConstInBoundsGEP1_64(i32, at, 1),
-                                       builder.CreateSub(covered, index(1)), false);
+                        Value *above = builder.CreateSub(covered, index(1));
+                        auto *fixed = dyn_cast<ConstantInt>(above);
+                        if (fixed && fixed->getSExtValue() <= kMaxValuesMovedOneByOne) {
+                            moveHeapValues(builder.CreateConstInBoundsGEP1_64(i32, at, 1), above,
+                                           false);
+                        } else {
+                            builder.CreateStore(start, holeLocal);
+                            hole = true;
+                        }
                         builder.CreateStore(builder.CreateNUWSub(size, index(1)), sizeSlot);
                         push(value);
                         jump(next);
@@ -783,6 +851,7 @@ void CodeGen::emitCachedRoll(Value *rollDepth, Value *rolls, int next) {
 }
 
 void CodeGen::emitHeapRoll(Value *rollDepth, Value *rolls) {
+    closeHole();
     Value *size = builder.CreateLoad(i64, sizeSlot, "size");
     Value *base = builder.CreateInBoundsGEP(
         i32, stackBuffer(), builder.CreateSub(size, builder.CreateSExt(rollDepth, i64)));
@@ -1048,6 +1117,7 @@ void CodeGen::emit(const Graph &graph) {
     sizeLocal = builder.CreateAlloca(i64, nullptr, "size.slot");
     capacityLocal = builder.CreateAlloca(i64, nullptr, "capacity.slot");
     bufferLocal = builder.CreateAlloca(ptr, nullptr, "buffer.slot");
+    holeLocal = builder.CreateAlloca(i64, nullptr, "hole.slot");
     // External (but hidden) linkage keeps interprocedural constant propagation from tracking
     // every store to these globals, which takes it long in large programs.
     auto global = [&](Type *type, const char *name) {
