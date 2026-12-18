@@ -104,9 +104,9 @@ private:
     // position i (0 is the bottom, or the value just above the heap ones).
     std::vector<AllocaInst *> slots;
     // Heap stack: buffer[0..size) holds the values below the window, buffer[size - 1] being the
-    // highest of them. The slots for these are allocas in main and globals in the functions
-    // of generic copies; sizeSlot, capacitySlot and bufferSlot are those of the code being
-    // emitted.
+    // highest of them. The slots for these are allocas, in main and in each function of
+    // generic copies (see genericSlots), and globals pass them from one function to another;
+    // sizeSlot, capacitySlot and bufferSlot are those of the code being emitted.
     Value *sizeSlot = nullptr;      // i64
     Value *capacitySlot = nullptr;  // i64: how many values the buffer has room for
     Value *bufferSlot = nullptr;    // ptr
@@ -121,6 +121,14 @@ private:
     // specialize the functions for every entry, which takes most of opt's time.
     std::vector<Function *> genericFunctions;
     std::vector<SwitchInst *> genericEntries;
+    // The heap stack's size, capacity and buffer in each function of generic copies: allocas,
+    // which it loads from the globals on entry and stores back to them before it enters
+    // another one, so that mem2reg keeps them in registers. In the globals themselves, every
+    // store of a value to the buffer, which might alias them, would make LLVM load them again.
+    struct HeapSlots {
+        AllocaInst *size, *capacity, *buffer;
+    };
+    std::vector<HeapSlots> genericSlots;
     struct GenericCopy {
         int function;
         int entry;
@@ -288,8 +296,17 @@ BasicBlock *CodeGen::copyOf(int node, int stateKey) {
             BasicBlock *entryBB = BasicBlock::Create(ctx, "entry", function);
             BasicBlock *noEntryBB = BasicBlock::Create(ctx, "no_entry", function);
             new UnreachableInst(ctx, noEntryBB);
-            Value *entry = new LoadInst(i32, entryGlobal, "entry", entryBB);
-            genericEntries.push_back(SwitchInst::Create(entry, noEntryBB, 0, entryBB));
+            IRBuilder<> entryBuilder(entryBB);
+            auto local = [&](Type *type, GlobalVariable *global, const char *name) {
+                AllocaInst *slot = entryBuilder.CreateAlloca(type, nullptr, name);
+                entryBuilder.CreateStore(entryBuilder.CreateLoad(type, global), slot);
+                return slot;
+            };
+            genericSlots.push_back({ local(i64, sizeGlobal, "size.slot"),
+                                     local(i64, capacityGlobal, "capacity.slot"),
+                                     local(ptr, bufferGlobal, "buffer.slot") });
+            Value *entry = entryBuilder.CreateLoad(i32, entryGlobal, "entry");
+            genericEntries.push_back(entryBuilder.CreateSwitch(entry, noEntryBB));
             genericFunctions.push_back(function);
         }
         function = genericFunctions[group];
@@ -318,9 +335,9 @@ void CodeGen::jump(int node) {
         builder.CreateBr(target);
         return;
     }
-    // A generic copy in another function. From main, hand the heap stack over in the globals
-    // and return when the program ends; from another function, tail-call, so that loops through
-    // several functions do not grow the call stack.
+    // A generic copy in another function. Hand the heap stack over in the globals; from main,
+    // call it and return when the program ends; from another function, tail-call, so that
+    // loops through several functions do not grow the call stack.
     GenericCopy &copy = genericCopies[node];
     SwitchInst *entries = genericEntries[copy.function];
     if (copy.entry < 0) {
@@ -329,10 +346,10 @@ void CodeGen::jump(int node) {
     }
     Function *function = genericFunctions[copy.function];
     builder.CreateStore(constant(copy.entry), entryGlobal);
+    builder.CreateStore(builder.CreateLoad(i64, sizeSlot), sizeGlobal);
+    builder.CreateStore(builder.CreateLoad(i64, capacitySlot), capacityGlobal);
+    builder.CreateStore(builder.CreateLoad(ptr, bufferSlot), bufferGlobal);
     if (currentFunction() == mainFunc) {
-        builder.CreateStore(builder.CreateLoad(i64, sizeLocal), sizeGlobal);
-        builder.CreateStore(builder.CreateLoad(i64, capacityLocal), capacityGlobal);
-        builder.CreateStore(builder.CreateLoad(ptr, bufferLocal), bufferGlobal);
         builder.CreateCall(function);
         builder.CreateRet(constant(0));
     } else {
@@ -1145,10 +1162,12 @@ void CodeGen::emit(const Graph &graph) {
         auto [nodeIndex, key] = pending.front();
         pending.pop_front();
         builder.SetInsertPoint(copies[{ nodeIndex, key }]);
-        bool inMain = key != kGenericKey;
-        sizeSlot = inMain ? static_cast<Value *>(sizeLocal) : sizeGlobal;
-        capacitySlot = inMain ? static_cast<Value *>(capacityLocal) : capacityGlobal;
-        bufferSlot = inMain ? static_cast<Value *>(bufferLocal) : bufferGlobal;
+        if (key != kGenericKey) {
+            sizeSlot = sizeLocal, capacitySlot = capacityLocal, bufferSlot = bufferLocal;
+        } else {
+            const HeapSlots &slots = genericSlots[genericCopies[nodeIndex].function];
+            sizeSlot = slots.size, capacitySlot = slots.capacity, bufferSlot = slots.buffer;
+        }
         enter(nodeIndex, key);
         emitNode(nodes[nodeIndex]);
     }
