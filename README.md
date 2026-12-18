@@ -6,7 +6,7 @@ English | [日本語](README.ja.md)
 
 ![A Piet program compiled and run with Pietric](docs/demo.gif)
 
-Pietric is a C++-centric compiler for the Piet programming language. Piet is an esoteric, stack-based language where programs are painted as abstract images. This compiler uses LLVM IR as its intermediate representation and then generates machine code. The Piet stack and I/O are implemented directly in the generated IR, so LLVM's optimizer can see through every operation, and the resulting program needs nothing but the C library (with the POSIX functions `write` and `isatty`).
+Pietric is a C++-centric compiler for the Piet programming language. Piet is an esoteric, stack-based language where programs are painted as abstract images. This compiler uses LLVM IR as its intermediate representation and then generates machine code. The Piet stack and I/O are implemented directly in the generated IR, so LLVM's optimizer can see through every operation, and the resulting program needs nothing but the C library (with the POSIX functions `read`, `write` and `isatty`).
 
 ## Performance
 
@@ -104,8 +104,8 @@ cc program.o -o program
 Pietric does as much as it can at compile time, and lays out the rest so that LLVM can keep the Piet stack in registers:
 
 - **Static analysis of the image**: the image becomes a graph of program states (a color block with a DP and a CC), with exits, white slides and blocked edges all resolved at compile time. An analysis over the graph then finds the values that are always on top of the stack, so that a roll by pushed constants becomes a renaming and checks such as division by zero disappear.
-- **The stack in registers**: each state is compiled once for every stack depth it is reached with (up to 16), so the depth is a constant and every stack value is an SSA value; `tests/cases/pietric.png` folds into seven writes of `pietric`. Deeper stacks keep their top 8 values in registers and only the rest on a heap buffer.
-- **Very large programs**: past a budget of copies, the code keeps the stack on the heap and is split into functions of a few hundred states, so that LLVM never sees one huge function.
+- **The stack in registers**: each state is compiled once for every stack depth it is reached with (up to 16), so the depth is a constant and every stack value is an SSA value; `tests/cases/pietric.png` folds into seven writes of `pietric`. Deeper stacks keep their top 8 values in registers and only the rest on a heap buffer, where a roll that takes a value from deep in the stack leaves a hole for the next roll to put it back in.
+- **Very large programs**: past a budget of copies, and after a roll by a depth out of range, which programs seldom make, the code keeps the stack on the heap and is split into functions of a few hundred states, so that LLVM never sees one huge function.
 
 ## Semantics
 
@@ -118,7 +118,7 @@ Pietric follows the [Piet specification](https://www.dangermouse.net/esoteric/pi
 - `roll` with a negative depth, or a depth greater than the number of remaining values, is ignored and leaves its two arguments on the stack.
 - `pointer` turns the DP clockwise by the popped value modulo 4 (anticlockwise for negative values); `switch` toggles the CC the absolute value of the popped value times.
 - `in(number)` skips whitespace and reads an optionally signed decimal integer; `in(char)` reads one byte. If nothing can be read (end of input, or no number at the current position), nothing is pushed. `out(char)` writes the low byte of the value.
-- Output is buffered in the program and written out when 64 KiB have accumulated, before the program reads input, and when it ends; if stdout is a terminal, also after each newline. A program that is killed loses the output it has not written out yet.
+- Output is buffered in the program and written out when 64 KiB have accumulated, before the program reads more input from stdin (input is read up to 64 KiB at a time, so a program waits for input only after its output has been written), and when it ends; if stdout is a terminal, also after each newline. A program that is killed loses the output it has not written out yet.
 - Sliding through white codels follows the 2008 clarification of the specification: the program terminates when it would retrace its route within a white region.
 - The program starts at the top-left codel; if it is black or white, the compiled program does nothing.
 - All colors other than the 20 Piet colors are treated as one extra color: its codels form blocks like any other color, but moving into or out of them never executes a command.

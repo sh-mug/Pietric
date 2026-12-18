@@ -35,18 +35,22 @@ private:
     Function *defineWriteNumber();
 
     // Input goes through piet.getc, which returns a character put back by
-    // piet.read_number before reading a new one.
+    // piet.read_number before reading a new one. It reads stdin into piet.in
+    // (piet.in_length bytes, of which piet.in_pos are taken), and writes out
+    // the buffered output only before it reads more, so that a prompt is
+    // visible before the program waits for input. piet.in_end is set at the
+    // end of input.
     GlobalVariable *lookahead = nullptr;
+    GlobalVariable *inBuffer = nullptr, *inPos = nullptr, *inLength = nullptr, *inEnd = nullptr;
     Function *defineGetc();
     Function *defineReadNumber(Function *getc);
     Function *defineReadChar(Function *getc);
-    // Writes out the buffered output before reading, so that a prompt is
-    // visible before the program waits for input.
     void flushOutput();
 };
 
-// The size of the output buffer, and the longest decimal number (-2147483648).
+// The sizes of the output and input buffers, and the longest decimal number (-2147483648).
 constexpr int64_t kOutputBufferSize = 1 << 16;
+constexpr int64_t kInputBufferSize = 1 << 16;
 constexpr int64_t kMaxNumberLength = 11;
 
 RuntimeBuilder::RuntimeBuilder(Module &module)
@@ -402,25 +406,70 @@ Function *RuntimeBuilder::defineWriteNumber() {
     return f;
 }
 
-// i32 piet.getc()
+// i32 piet.getc(): the next byte of input, or -1 (EOF) at the end of input.
 Function *RuntimeBuilder::defineGetc() {
-    FunctionCallee getcharF = module.getOrInsertFunction("getchar", FunctionType::get(i32, false));
+    FunctionCallee readF =
+        module.getOrInsertFunction("read", FunctionType::get(i64, { i32, ptr, i64 }, false));
+    Type *i8 = builder.getInt8Ty();
     // The character put back, or -1 (EOF) if there is none.
     lookahead = new GlobalVariable(module, i32, false, GlobalValue::InternalLinkage,
                                    builder.getInt32(-1), "piet.lookahead");
+    ArrayType *inTy = ArrayType::get(i8, kInputBufferSize);
+    inBuffer = new GlobalVariable(module, inTy, false, GlobalValue::InternalLinkage,
+                                  ConstantAggregateZero::get(inTy), "piet.in");
+    inPos = new GlobalVariable(module, i64, false, GlobalValue::InternalLinkage,
+                               ConstantInt::get(i64, 0), "piet.in_pos");
+    inLength = new GlobalVariable(module, i64, false, GlobalValue::InternalLinkage,
+                                  ConstantInt::get(i64, 0), "piet.in_length");
+    inEnd = new GlobalVariable(module, builder.getInt1Ty(), false, GlobalValue::InternalLinkage,
+                               builder.getFalse(), "piet.in_end");
 
     Function *f = define("piet.getc", FunctionType::get(i32, false));
     BasicBlock *takeBB = BasicBlock::Create(ctx, "take", f);
+    BasicBlock *bufferBB = BasicBlock::Create(ctx, "buffer", f);
+    BasicBlock *nextBB = BasicBlock::Create(ctx, "next", f);
+    BasicBlock *refillBB = BasicBlock::Create(ctx, "refill", f);
     BasicBlock *readBB = BasicBlock::Create(ctx, "read", f);
+    BasicBlock *filledBB = BasicBlock::Create(ctx, "filled", f);
+    BasicBlock *endBB = BasicBlock::Create(ctx, "end", f);
     Value *c = builder.CreateLoad(i32, lookahead);
-    builder.CreateCondBr(builder.CreateICmpSGE(c, builder.getInt32(0)), takeBB, readBB);
+    builder.CreateCondBr(builder.CreateICmpSGE(c, builder.getInt32(0)), takeBB, bufferBB);
 
     builder.SetInsertPoint(takeBB);
     builder.CreateStore(builder.getInt32(-1), lookahead);
     builder.CreateRet(c);
 
+    builder.SetInsertPoint(bufferBB);
+    Value *pos = builder.CreateLoad(i64, inPos);
+    Value *length = builder.CreateLoad(i64, inLength);
+    builder.CreateCondBr(builder.CreateICmpSLT(pos, length), nextBB, refillBB);
+
+    builder.SetInsertPoint(nextBB);
+    PHINode *at = builder.CreatePHI(i64, 2, "at");
+    at->addIncoming(pos, bufferBB);
+    Value *byte = builder.CreateLoad(i8, builder.CreateInBoundsGEP(i8, inBuffer, at));
+    builder.CreateStore(builder.CreateAdd(at, ConstantInt::get(i64, 1)), inPos);
+    builder.CreateRet(builder.CreateZExt(byte, i32));
+
+    // At the end of input (or on a read error, as getchar would), every later read gives EOF.
+    builder.SetInsertPoint(refillBB);
+    Value *ended = builder.CreateLoad(builder.getInt1Ty(), inEnd);
+    builder.CreateCondBr(ended, endBB, readBB);
+
     builder.SetInsertPoint(readBB);
-    builder.CreateRet(builder.CreateCall(getcharF));
+    flushOutput();
+    Value *got = builder.CreateCall(
+        readF, { builder.getInt32(0), inBuffer, ConstantInt::get(i64, kInputBufferSize) });
+    builder.CreateCondBr(builder.CreateICmpSGT(got, ConstantInt::get(i64, 0)), filledBB, endBB);
+
+    builder.SetInsertPoint(filledBB);
+    builder.CreateStore(got, inLength);
+    at->addIncoming(ConstantInt::get(i64, 0), filledBB);
+    builder.CreateBr(nextBB);
+
+    builder.SetInsertPoint(endBB);
+    builder.CreateStore(builder.getTrue(), inEnd);
+    builder.CreateRet(builder.getInt32(-1));
     return f;
 }
 
@@ -441,7 +490,6 @@ Function *RuntimeBuilder::defineReadNumber(Function *getc) {
     // Puts c back; at end of input c is -1, which leaves nothing to read back.
     auto putBack = [&](Value *c) { builder.CreateStore(c, lookahead); };
 
-    flushOutput();
     builder.CreateBr(skipBB);
 
     // Skip whitespace (as isspace does in the C locale: space and \t \n \v \f \r).
@@ -497,7 +545,6 @@ Function *RuntimeBuilder::defineReadNumber(Function *getc) {
 Function *RuntimeBuilder::defineReadChar(Function *getc) {
     StructType *resultTy = StructType::get(ctx, { builder.getInt1Ty(), i32 });
     Function *f = define("piet.read_char", FunctionType::get(resultTy, false));
-    flushOutput();
     Value *c = builder.CreateCall(getc);
     Value *ok = builder.CreateICmpSGE(c, builder.getInt32(0));
     Value *result = builder.CreateInsertValue(PoisonValue::get(resultTy), ok, 0);
