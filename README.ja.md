@@ -2,7 +2,7 @@
 
 [English](README.md) | 日本語
 
-**最速の Piet コンパイラ**：生成したプログラムは [PietCC](https://github.com/pwang00/pietcc) の 5〜130 倍、インタプリタ [npiet](https://www.bertnase.de/npiet/) の 150〜4,900 倍の速さで動きます（[ベンチマーク](bench/README.ja.md)）。
+**最速の Piet コンパイラ**：生成したプログラムは [PietCC](https://github.com/pwang00/pietcc) の 5〜130 倍、インタプリタ [npiet](https://www.bertnase.de/npiet/) の 170〜4,800 倍の速さで動きます（[ベンチマーク](bench/README.ja.md)）。
 
 ![Pietric で Piet のプログラムをコンパイルして実行する様子](docs/demo.gif)
 
@@ -19,11 +19,11 @@ Pietric は、Piet のための C++ 製コンパイラです。Piet は、プロ
 
 | プログラム | **Pietric** | PietCC | npiet | rpiet | piet_programming_language |
 |---|---|---|---|---|---|
-| Piet 製 Brainfuck インタプリタで `squares.b` を実行 | **0.095** | 5.5 † | 144 | 12.3 | 207 |
-| アッカーマン関数 A(3, 12) | **0.343** | 43.5 | > 600 | > 600 | > 600 |
-| 竹内関数 tak(26, 16, 8) | **0.589** | 6.21 | 292 | 127 | > 600 |
-| 試し割りで 500,000 までの素数を数える | **0.173** | 5.73 | 270 | 68.4 | > 600 |
-| 10⁷ 個の数値を出力 | **0.155** | 0.79 | 24.0 | 7.47 | 240 |
+| Piet 製 Brainfuck インタプリタで `squares.b` を実行 | **0.043** | 5.5 † | 144 | 12.3 | 207 |
+| アッカーマン関数 A(3, 12) | **0.323** | 43.5 | > 600 | > 600 | > 600 |
+| 竹内関数 tak(26, 16, 8) | **0.097** | 6.21 | 292 | 127 | > 600 |
+| 試し割りで 500,000 までの素数を数える | **0.165** | 5.73 | 270 | 68.4 | > 600 |
+| 10⁷ 個の数値を出力 | **0.137** | 0.79 | 24.0 | 7.47 | 240 |
 
 Pietric と PietCC はコンパイラで、表の時間はコンパイルしたプログラムの実行時間です。[npiet](https://www.bertnase.de/npiet/)、[rpiet](https://github.com/tessi/rpiet)、[piet_programming_language](https://github.com/your-diary/piet_programming_language) はインタプリタです。† は最適化なしの PietCC です（`--o2` ではコンパイルが30分で終わりませんでした）。実行は 600 秒で打ち切っています。計測は Intel Core i5-12400 で行いました。詳細と、手元で再現する方法は [bench/README.ja.md](bench/README.ja.md) を見てください。
 

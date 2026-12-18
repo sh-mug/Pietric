@@ -2,7 +2,7 @@
 
 English | [日本語](README.ja.md)
 
-**The fastest compiler for Piet**: programs run 5–130× faster than with [PietCC](https://github.com/pwang00/pietcc) and 150–4,900× faster than with the [npiet](https://www.bertnase.de/npiet/) interpreter ([benchmarks](bench/README.md)).
+**The fastest compiler for Piet**: programs run 5–130× faster than with [PietCC](https://github.com/pwang00/pietcc) and 170–4,800× faster than with the [npiet](https://www.bertnase.de/npiet/) interpreter ([benchmarks](bench/README.md)).
 
 ![A Piet program compiled and run with Pietric](docs/demo.gif)
 
@@ -19,11 +19,11 @@ Each row below is one Piet program with the same input for every implementation;
 
 | Program | **Pietric** | PietCC | npiet | rpiet | piet_programming_language |
 |---|---|---|---|---|---|
-| Brainfuck interpreter in Piet, running `squares.b` | **0.095** | 5.5 † | 144 | 12.3 | 207 |
-| Ackermann function A(3, 12) | **0.343** | 43.5 | > 600 | > 600 | > 600 |
-| Takeuchi function tak(26, 16, 8) | **0.589** | 6.21 | 292 | 127 | > 600 |
-| Primes up to 500,000 by trial division | **0.173** | 5.73 | 270 | 68.4 | > 600 |
-| Printing 10⁷ numbers | **0.155** | 0.79 | 24.0 | 7.47 | 240 |
+| Brainfuck interpreter in Piet, running `squares.b` | **0.043** | 5.5 † | 144 | 12.3 | 207 |
+| Ackermann function A(3, 12) | **0.323** | 43.5 | > 600 | > 600 | > 600 |
+| Takeuchi function tak(26, 16, 8) | **0.097** | 6.21 | 292 | 127 | > 600 |
+| Primes up to 500,000 by trial division | **0.165** | 5.73 | 270 | 68.4 | > 600 |
+| Printing 10⁷ numbers | **0.137** | 0.79 | 24.0 | 7.47 | 240 |
 
 Pietric and PietCC are compilers (the times are those of the compiled programs); [npiet](https://www.bertnase.de/npiet/), [rpiet](https://github.com/tessi/rpiet) and [piet_programming_language](https://github.com/your-diary/piet_programming_language) are interpreters. † PietCC without optimization: with `--o2` it did not finish compiling in 30 minutes. Runs were stopped after 600 s. Measured on an Intel Core i5-12400; see [bench/README.md](bench/README.md) for the details and for how to run them yourself.
 

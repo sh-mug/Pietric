@@ -14,14 +14,14 @@ The results, in seconds (runs stopped after 600 s; † PietCC without optimizati
 
 | Program | **Pietric** | PietCC | npiet | rpiet | piet_programming_language |
 |---|---|---|---|---|---|
-| Brainfuck interpreter in Piet, running `squares.b` | **0.095** | 5.5 † | 144 | 12.3 | 207 |
-| Brainfuck interpreter in Piet, running four nested loops | **0.023** | 0.50 † | 18.3 | 2.17 | 36.8 |
-| Ackermann function A(3, 12) | **0.343** | 43.5 | > 600 | > 600 | > 600 |
-| Takeuchi function tak(26, 16, 8) | **0.589** | 6.21 | 292 | 127 | > 600 |
-| Sum of c mod 7 for c up to 10⁸ | **0.047** | 3.76 | 231 | 57.5 | > 600 |
-| Primes up to 500,000 by trial division | **0.173** | 5.73 | 270 | 68.4 | > 600 |
-| Values read 3 to 52 deep in the stack, 10⁷ times | **0.108** | 2.37 | 83.5 | 16.6 | 506 |
-| Printing 10⁷ numbers | **0.155** | 0.79 | 24.0 | 7.47 | 240 |
+| Brainfuck interpreter in Piet, running `squares.b` | **0.043** | 5.5 † | 144 | 12.3 | 207 |
+| Brainfuck interpreter in Piet, running four nested loops | **0.013** | 0.50 † | 18.3 | 2.17 | 36.8 |
+| Ackermann function A(3, 12) | **0.323** | 43.5 | > 600 | > 600 | > 600 |
+| Takeuchi function tak(26, 16, 8) | **0.097** | 6.21 | 292 | 127 | > 600 |
+| Sum of c mod 7 for c up to 10⁸ | **0.048** | 3.76 | 231 | 57.5 | > 600 |
+| Primes up to 500,000 by trial division | **0.165** | 5.73 | 270 | 68.4 | > 600 |
+| Values read 3 to 52 deep in the stack, 10⁷ times | **0.029** | 2.37 | 83.5 | 16.6 | 506 |
+| Printing 10⁷ numbers | **0.137** | 0.79 | 24.0 | 7.47 | 240 |
 
 The implementations, as measured (Ubuntu 22.04 on WSL2, Intel Core i5-12400):
 
@@ -37,12 +37,12 @@ Compile times of the two compilers:
 
 | Program | Pietric | PietCC |
 |---|---|---|
-| Brainfuck interpreter | 4.9 s | 8.3 s without optimization (`--o2`: did not finish in 30 minutes) |
-| Ackermann function | 0.27 s | 0.80 s |
-| Takeuchi function | 5.0 s | 85.6 s |
-| Sum of c mod 7 | 0.09 s | 0.27 s |
-| Primes | 0.16 s | 3.3 s |
-| Values deep in the stack | 0.30 s | 11.1 s |
+| Brainfuck interpreter | 5.9 s | 8.3 s without optimization (`--o2`: did not finish in 30 minutes) |
+| Ackermann function | 0.54 s | 0.80 s |
+| Takeuchi function | 3.3 s | 85.6 s |
+| Sum of c mod 7 | 0.18 s | 0.27 s |
+| Primes | 0.59 s | 3.3 s |
+| Values deep in the stack | 1.3 s | 11.1 s |
 | Printing numbers | 0.10 s | 0.19 s |
 
 To run the benchmarks from the root of the repository (Python 3 with Pillow; PietCC also needs `llc` and `clang` on the `PATH`), give the implementations you have:
