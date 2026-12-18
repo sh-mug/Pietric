@@ -348,10 +348,7 @@ Function *RuntimeBuilder::defineWriteNumber() {
     BasicBlock *fullBB = BasicBlock::Create(ctx, "full", f);
     BasicBlock *convertBB = BasicBlock::Create(ctx, "convert", f);
     BasicBlock *digitsBB = BasicBlock::Create(ctx, "digits", f);
-    BasicBlock *copyBB = BasicBlock::Create(ctx, "copy", f);
     BasicBlock *doneBB = BasicBlock::Create(ctx, "done", f);
-    // The digits, last one first.
-    Value *digits = builder.CreateAlloca(ArrayType::get(i8, kMaxNumberLength), nullptr, "digits");
     Value *length = builder.CreateLoad(i64, outLength);
     Value *isFull = builder.CreateICmpSGT(
         length, ConstantInt::get(i64, kOutputBufferSize - kMaxNumberLength));
@@ -369,42 +366,38 @@ Function *RuntimeBuilder::defineWriteNumber() {
     Value *negative = builder.CreateICmpSLT(value, builder.getInt32(0));
     Value *magnitude =
         builder.CreateSelect(negative, builder.CreateSub(builder.getInt32(0), value), value);
+    // The number of digits: 1, plus 1 for each power of ten up to the magnitude.
+    Value *digitCount = ConstantInt::get(i64, 1);
+    for (uint64_t power = 10; power <= UINT32_MAX; power *= 10) {
+        Value *reaches = builder.CreateICmpUGE(magnitude, builder.getInt32(power));
+        digitCount = builder.CreateAdd(digitCount, builder.CreateZExt(reaches, i64));
+    }
+    // The sign, then the digits, written into the output buffer from the last one back. (A
+    // buffer of digits, last one first, to be copied in order would be written a byte at a time
+    // and copied, once vectorized, 4 or more bytes at a time, which the CPU cannot forward from
+    // the byte stores: each copy waits for the stores to finish.)
+    builder.CreateStore(builder.getInt8('-'), builder.CreateInBoundsGEP(i8, outBuffer, start));
+    Value *first = builder.CreateAdd(start, builder.CreateZExt(negative, i64));  // overwrites '-'
+    Value *end = builder.CreateAdd(first, digitCount);
+    Value *last = builder.CreateSub(end, ConstantInt::get(i64, 1));
     builder.CreateBr(digitsBB);
 
     builder.SetInsertPoint(digitsBB);
-    PHINode *count = builder.CreatePHI(i64, 2, "count");
+    PHINode *at = builder.CreatePHI(i64, 2, "at");
     PHINode *rest = builder.CreatePHI(i32, 2, "rest");
     Value *lastDigit = builder.CreateURem(rest, builder.getInt32(10));
     Value *digit = builder.CreateAdd(builder.CreateTrunc(lastDigit, i8), builder.getInt8('0'));
-    builder.CreateStore(digit, builder.CreateInBoundsGEP(i8, digits, count));
-    Value *nextCount = builder.CreateAdd(count, ConstantInt::get(i64, 1));
+    builder.CreateStore(digit, builder.CreateInBoundsGEP(i8, outBuffer, at));
+    Value *nextAt = builder.CreateSub(at, ConstantInt::get(i64, 1));
     Value *nextRest = builder.CreateUDiv(rest, builder.getInt32(10));
-    count->addIncoming(ConstantInt::get(i64, 0), convertBB);
-    count->addIncoming(nextCount, digitsBB);
+    at->addIncoming(last, convertBB);
+    at->addIncoming(nextAt, digitsBB);
     rest->addIncoming(magnitude, convertBB);
     rest->addIncoming(nextRest, digitsBB);
-    builder.CreateCondBr(builder.CreateICmpNE(nextRest, builder.getInt32(0)), digitsBB, copyBB);
-
-    // The sign, then the digits in order.
-    builder.SetInsertPoint(copyBB);
-    BasicBlock *signBB = builder.GetInsertBlock();
-    Value *signAt = builder.CreateInBoundsGEP(i8, outBuffer, start);
-    builder.CreateStore(builder.getInt8('-'), signAt);  // overwritten below if not negative
-    Value *first = builder.CreateAdd(start, builder.CreateZExt(negative, i64));
-    BasicBlock *loopBB = BasicBlock::Create(ctx, "copy_digit", f, doneBB);
-    builder.CreateBr(loopBB);
-    builder.SetInsertPoint(loopBB);
-    PHINode *i = builder.CreatePHI(i64, 2, "i");
-    i->addIncoming(ConstantInt::get(i64, 0), signBB);
-    Value *from = builder.CreateSub(builder.CreateSub(nextCount, i), ConstantInt::get(i64, 1));
-    Value *c = builder.CreateLoad(i8, builder.CreateInBoundsGEP(i8, digits, from));
-    builder.CreateStore(c, builder.CreateInBoundsGEP(i8, outBuffer, builder.CreateAdd(first, i)));
-    Value *nextI = builder.CreateAdd(i, ConstantInt::get(i64, 1));
-    i->addIncoming(nextI, loopBB);
-    builder.CreateCondBr(builder.CreateICmpULT(nextI, nextCount), loopBB, doneBB);
+    builder.CreateCondBr(builder.CreateICmpNE(nextRest, builder.getInt32(0)), digitsBB, doneBB);
 
     builder.SetInsertPoint(doneBB);
-    builder.CreateStore(builder.CreateAdd(first, nextCount), outLength);
+    builder.CreateStore(end, outLength);
     builder.CreateRetVoid();
     return f;
 }
