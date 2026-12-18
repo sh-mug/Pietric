@@ -199,6 +199,10 @@ private:
     // cached copy beyond kMaxCachedCopies, moves the window to the heap and continues
     // generically.
     void jump(int node);
+    // Ends the current block with a branch to the generic copy of `node`, with the stack moved
+    // to the heap. For ways that programs seldom take: depth-tracked and cached copies would
+    // follow them with copies of the rest of the program of their own, all in main.
+    void jumpToGeneric(int node);
 
     // --- Stack operations, for every kind of copy ---
     // Reads and writes slot i.
@@ -360,6 +364,17 @@ void CodeGen::jump(int node) {
         builder.CreateCall(function)->setTailCallKind(CallInst::TCK_MustTail);
         builder.CreateRetVoid();
     }
+}
+
+void CodeGen::jumpToGeneric(int node) {
+    if (tracked())
+        spill();
+    if (cached()) {
+        moveToHeap(depth);
+        mode = Mode::Generic;
+        depth = 0;
+    }
+    jump(node);
 }
 
 void CodeGen::enter(int node, int key) {
@@ -737,7 +752,8 @@ void CodeGen::emitRoll(int next) {
             Value *rolls = pop();
             Value *rollDepth = pop();
             // A negative depth, or one greater than the number of remaining values, cannot
-            // be rolled: the command is ignored, so the arguments go back on the stack.
+            // be rolled: the command is ignored, so the arguments go back on the stack. As
+            // programs seldom do that, the program then continues in generic copies.
             Value *size = stackSize();
             Value *wideDepth = builder.CreateSExt(rollDepth, i64);
             Value *valid = builder.CreateAnd(builder.CreateICmpSGE(rollDepth, constant(0)),
@@ -761,7 +777,7 @@ void CodeGen::emitRoll(int next) {
                 [&] {
                     push(rollDepth);
                     push(rolls);
-                    jump(next);
+                    jumpToGeneric(next);
                 });
         },
         [&] { jump(next); });
