@@ -154,18 +154,22 @@ private:
     // finds at the top of the stack, so that a roll by pushed constants becomes a renaming of
     // slots and branches on constants need only one side.
     std::vector<Value *> known;
+    // In a generic copy, the values at the top of the heap stack, where known (else null), top
+    // first: the constants that knownTops finds there, and the values that the copy pushes.
+    std::vector<Value *> heapTops;
     struct State {
         Mode mode;
         int depth;
         bool hole;
-        std::vector<Value *> known;
+        std::vector<Value *> known, heapTops;
     };
-    State state() const { return { mode, depth, hole, known }; }
+    State state() const { return { mode, depth, hole, known, heapTops }; }
     void restore(State saved) {
         mode = saved.mode;
         depth = saved.depth;
         hole = saved.hole;
         known = std::move(saved.known);
+        heapTops = std::move(saved.heapTops);
     }
     int stateKey() const;
     // Sets the state for the copy of `node` with state key `key`.
@@ -373,6 +377,10 @@ void CodeGen::enter(int node, int key) {
     const std::vector<int32_t> &tops = knownTops[node];
     for (int i = 0; i < depth && i < static_cast<int>(tops.size()); i++)
         known[depth - 1 - i] = constant(tops[i]);
+    heapTops.clear();
+    if (generic())
+        for (int32_t top : tops)
+            heapTops.push_back(constant(top));
 }
 
 // The effect of a command on the known values at the top of the stack (top first): what is
@@ -509,6 +517,12 @@ Value *CodeGen::pop() {
     // The callers check the size first, so it cannot wrap.
     Value *newSize = builder.CreateNUWSub(stackSize(), index(1));
     builder.CreateStore(newSize, sizeSlot);
+    if (!heapTops.empty()) {
+        Value *top = heapTops.front();
+        heapTops.erase(heapTops.begin());
+        if (top)
+            return top;
+    }
     return builder.CreateLoad(i32, builder.CreateInBoundsGEP(i32, stackBuffer(), newSize));
 }
 
@@ -526,6 +540,9 @@ void CodeGen::push(Value *value) {
     reserve(size, 1);
     builder.CreateStore(value, builder.CreateInBoundsGEP(i32, stackBuffer(), size));
     builder.CreateStore(builder.CreateNUWAdd(size, index(1)), sizeSlot);
+    heapTops.insert(heapTops.begin(), value);
+    if (heapTops.size() > kMaxTrackedDepth)
+        heapTops.pop_back();
 }
 
 void CodeGen::reserve(Value *size, int count) {
@@ -869,6 +886,33 @@ void CodeGen::emitCachedRoll(Value *rollDepth, Value *rolls, int next) {
 
 void CodeGen::emitHeapRoll(Value *rollDepth, Value *rolls) {
     closeHole();
+    // What is known of the top values no longer holds once they roll.
+    heapTops.clear();
+    // A roll of a few values by known values moves them in place, one value at a time, as
+    // moveHeapValues does: piet.roll moves them with memmove, whose loads the CPU cannot serve
+    // from the stores of the last roll.
+    auto *count = dyn_cast<ConstantInt>(rollDepth);
+    auto *by = dyn_cast<ConstantInt>(rolls);
+    if (count && by && count->getSExtValue() <= kMaxValuesMovedOneByOne) {
+        int64_t n = count->getSExtValue();
+        if (n < 2)
+            return;
+        // Every value moves `shift` places towards the top, wrapping round.
+        int64_t shift = (by->getSExtValue() % n + n) % n;
+        if (shift == 0)
+            return;
+        Value *size = builder.CreateLoad(i64, sizeSlot, "size");
+        Value *base =
+            builder.CreateInBoundsGEP(i32, stackBuffer(), builder.CreateSub(size, index(n)));
+        std::vector<Value *> values;
+        for (int64_t i = 0; i < n; i++)
+            values.push_back(
+                builder.CreateLoad(i32, builder.CreateConstInBoundsGEP1_64(i32, base, i)));
+        for (int64_t i = 0; i < n; i++)
+            builder.CreateStore(values[i],
+                                builder.CreateConstInBoundsGEP1_64(i32, base, (i + shift) % n));
+        return;
+    }
     Value *size = builder.CreateLoad(i64, sizeSlot, "size");
     Value *base = builder.CreateInBoundsGEP(
         i32, stackBuffer(), builder.CreateSub(size, builder.CreateSExt(rollDepth, i64)));
