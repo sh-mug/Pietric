@@ -24,6 +24,15 @@ constexpr int kWindowSize = 8;
 constexpr int kEvictCount = 2;
 static_assert(kEvictCount <= kWindowSize, "a full window must hold the values it moves");
 static_assert(kWindowSize <= kMaxTrackedDepth, "the window lives in the depth-tracked slots");
+// A known number of heap values that move one place, as rolls past the window move them, is
+// moved one value at a time up to this many, and with memmove beyond, which keeps the code of
+// deep rolls small. memmove, also when LLVM expands it inline, copies 8 or more bytes at a
+// time, so the next roll over the same values loads them 4 bytes off the stores of the last
+// one, which the CPU cannot forward to the loads: each such load waits for the stores to
+// finish. Moved one at a time, the values stay separate loads and stores, which LLVM forwards
+// from one roll to the next. In the Takeuchi benchmark, which rolls up to 18 values deep, 16 and
+// more are as fast as one another, and 8 is slower.
+constexpr int64_t kMaxValuesMovedOneByOne = 32;
 // Upper bounds on the number of depth-tracked and of cached node copies, which keep the code size
 // of large programs in check. Copies are created breadth-first from the start, so depth-tracked
 // copies of shallow states, many on paths that are never taken, would use up a shared budget
@@ -69,7 +78,8 @@ constexpr int kGenericKey = -1;
 // the heap is kept at run time. Commands work on the window as in depth-tracked copies; a full
 // window moves its bottom kEvictCount values to the heap, a command that needs more values than
 // the window holds first checks the heap and moves the values it needs back, and a roll deeper
-// than the window moves the whole window to the heap and rolls there.
+// than the window moves the whole window to the heap and rolls there, or, by 1 or -1, moves
+// only the value that passes the heap values it covers (see emitCachedRoll).
 //
 // Past kMaxTrackedCopies, execution continues in cached copies, and past kMaxCachedCopies in
 // generic copies, which keep every value on the heap and emit push and pop inline.
@@ -182,6 +192,8 @@ private:
     // Moves `count` values from the top of the heap stack, which must hold them, to the bottom
     // of the window.
     void refill(int count);
+    // Moves `count` heap values, starting at `from`, one place up or down.
+    void moveHeapValues(Value *from, Value *count, bool up);
     // Makes room in the heap buffer for `count` values above `size`.
     void reserve(Value *size, int count);
     // Rolls the top rollDepth values of the heap stack (the window must be empty).
@@ -529,6 +541,22 @@ void CodeGen::refill(int count) {
     depth += count;
 }
 
+void CodeGen::moveHeapValues(Value *from, Value *count, bool up) {
+    Value *to = builder.CreateConstInBoundsGEP1_64(i32, from, up ? 1 : -1);
+    if (auto *fixed = dyn_cast<ConstantInt>(count);
+        fixed && fixed->getSExtValue() <= kMaxValuesMovedOneByOne) {
+        std::vector<Value *> values;
+        for (int64_t i = 0; i < fixed->getSExtValue(); i++)
+            values.push_back(
+                builder.CreateLoad(i32, builder.CreateConstInBoundsGEP1_64(i32, from, i)));
+        for (int64_t i = 0; i < fixed->getSExtValue(); i++)
+            builder.CreateStore(values[i], builder.CreateConstInBoundsGEP1_64(i32, to, i));
+        return;
+    }
+    const Align align(sizeof(int32_t));
+    builder.CreateMemMove(to, align, from, align, builder.CreateMul(count, index(sizeof(int32_t))));
+}
+
 template <typename T, typename E> void CodeGen::emitBranch(Value *cond, T then, E otherwise) {
     if (auto *fixed = dyn_cast<ConstantInt>(cond)) {
         // Known at compile time: only one side can run.
@@ -693,10 +721,6 @@ void CodeGen::emitCachedRoll(Value *rollDepth, Value *rolls, int next) {
             throughHeap();
             return;
         }
-        const Align align(sizeof(int32_t));
-        auto bytes = [&](Value *count) {
-            return builder.CreateMul(count, index(sizeof(int32_t)));
-        };
         Value *covered = builder.CreateSExt(builder.CreateSub(rollDepth, constant(depth)), i64);
         // By 1 or by 1 - rollDepth, which is the same; likewise for -1 and rollDepth - 1.
         Value *byOne = builder.CreateOr(
@@ -711,11 +735,9 @@ void CodeGen::emitCachedRoll(Value *rollDepth, Value *rolls, int next) {
                 Value *top = pop();
                 Value *size = builder.CreateLoad(i64, sizeSlot, "size");
                 reserve(size, 1);
-                Value *buffer = stackBuffer();
                 Value *start = builder.CreateSub(size, covered);
-                Value *at = builder.CreateInBoundsGEP(i32, buffer, start);
-                builder.CreateMemMove(builder.CreateConstInBoundsGEP1_64(i32, at, 1), align, at,
-                                      align, bytes(covered));
+                Value *at = builder.CreateInBoundsGEP(i32, stackBuffer(), start);
+                moveHeapValues(at, covered, true);
                 builder.CreateStore(top, at);
                 builder.CreateStore(builder.CreateNUWAdd(size, index(1)), sizeSlot);
                 jump(next);
@@ -725,13 +747,11 @@ void CodeGen::emitCachedRoll(Value *rollDepth, Value *rolls, int next) {
                     [&] {
                         // The lowest covered heap value comes to the top.
                         Value *size = builder.CreateLoad(i64, sizeSlot, "size");
-                        Value *buffer = stackBuffer();
                         Value *start = builder.CreateSub(size, covered);
-                        Value *at = builder.CreateInBoundsGEP(i32, buffer, start);
+                        Value *at = builder.CreateInBoundsGEP(i32, stackBuffer(), start);
                         Value *value = builder.CreateLoad(i32, at);
-                        builder.CreateMemMove(at, align,
-                                              builder.CreateConstInBoundsGEP1_64(i32, at, 1),
-                                              align, bytes(builder.CreateSub(covered, index(1))));
+                        moveHeapValues(builder.CreateConstInBoundsGEP1_64(i32, at, 1),
+                                       builder.CreateSub(covered, index(1)), false);
                         builder.CreateStore(builder.CreateNUWSub(size, index(1)), sizeSlot);
                         push(value);
                         jump(next);
